@@ -12,97 +12,184 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.stereotype.Service;
 import tools.jackson.databind.ObjectMapper;
 
+import in.aditya.project.traffix.gateway.exception.GatewayPolicyException;
+import in.aditya.project.traffix.gateway.event.RequestEventPublisher;
+import in.aditya.project.traffix.gateway.model.StoredResponse;
+
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
-import java.util.Optional;
-import java.util.UUID;
+import java.util.*;
 
 @Service
 public class GatewayService {
+
+    private static final String IDEMPOTENT_REPLAY_HEADER = "Idempotent-Replayed";
+
     // route registry to get the specific route -> gives the compiled route
 
     private final RouteRegistry routeRegistry;
     private final ObjectMapper objectMapper;
     private final RateLimitService rateLimitService;
+    private final IdempotencyService idempotencyService;
+    private final ProxyService proxyService;
+    private final RequestEventPublisher eventPublisher;
 
     public GatewayService(RouteRegistry routeRegistry, ObjectMapper objectMapper,
-                          RateLimitService rateLimitService) {
+                          RateLimitService rateLimitService, IdempotencyService idempotencyService,
+                          ProxyService proxyService, RequestEventPublisher eventPublisher) {
         this.routeRegistry = routeRegistry;
         this.objectMapper = objectMapper;
         this.rateLimitService = rateLimitService;
+        this.idempotencyService = idempotencyService;
+        this.proxyService = proxyService;
+        this.eventPublisher = eventPublisher;
     }
 
     public ResponseEntity<byte[]> handle(HttpServletRequest request) {
         long startedAt = System.nanoTime();
+        String correlationId = correlationId(request);
 
+        GatewayRoute route = null;
         String outcome = "TARGET_ERROR";
         int statusCode = HttpStatus.INTERNAL_SERVER_ERROR.value();
         boolean rateLimited = false;
-        HttpHeaders policyHeaders = new HttpHeaders();
+        ResponseEntity<byte[]> result;
 
-        String correlationId = correlationId(request);
+        try {
+            Optional<CompiledRoute> matchedRoute = routeRegistry.find(request.getRequestURI());
 
-        Optional<CompiledRoute> matchedRoute = routeRegistry.find(request.getRequestURI());
+            if(!matchedRoute.isPresent()) {
+                outcome = "ROUTE_NOT_FOUND";
+                result = error(HttpStatus.NOT_FOUND, "No active route matches this request",
+                        correlationId, null);
+            }
+            else {
+                CompiledRoute compiledRoute = matchedRoute.get();
+                route = compiledRoute.getGatewayRoute();
 
-        if(!matchedRoute.isPresent()) {
-            outcome = "ROUTE_NOT_FOUND";
-            statusCode = HttpStatus.NOT_FOUND.value();
+                if(!route.getAllowedMethods().contains(request.getMethod())) {
+                    outcome = "METHOD_NOT_ALLOWED";
+                    HttpHeaders headers = new HttpHeaders();
+                    headers.set(HttpHeaders.ALLOW, String.join(", ", route.getAllowedMethods()));
+                    result = error(HttpStatus.METHOD_NOT_ALLOWED,
+                            "HTTP method is not allowed for this route", correlationId, headers);
+                }
+                else {
+                    RateLimitResult rateLimit = rateLimitService.check(route, clientIp(request));
+                    HttpHeaders policyHeaders = rateLimitHeaders(rateLimit);
 
-            return error(HttpStatus.NOT_FOUND, "No active route matches this request",
+                    if(!rateLimit.isAllowed()) {
+                        rateLimited = true;
+                        outcome = "RATE_LIMITED";
+                        policyHeaders.set(HttpHeaders.RETRY_AFTER,
+                                String.valueOf(rateLimit.getRetryAfterSeconds()));
+                        result = error(HttpStatus.TOO_MANY_REQUESTS, "Rate limit exceeded",
+                                correlationId, policyHeaders);
+                    }
+                    else {
+                        result = forward(compiledRoute, request, correlationId, policyHeaders);
+                        outcome = result.getHeaders().getFirst(IDEMPOTENT_REPLAY_HEADER) != null
+                                ? "IDEMPOTENT_REPLAY" : "PROXIED";
+                    }
+                }
+            }
+        }
+        catch(GatewayPolicyException exception) {
+            outcome = exception.getOutcome();
+            result = error(exception.getStatus(), exception.getMessage(), correlationId, null);
+        }
+        catch(RuntimeException exception) {
+            outcome = "GATEWAY_ERROR";
+            result = error(HttpStatus.INTERNAL_SERVER_ERROR, "Gateway failed to process the request",
                     correlationId, null);
         }
 
-        CompiledRoute compiledRoute = matchedRoute.get();
+        statusCode = result.getStatusCode().value();
+        long durationMs = (System.nanoTime() - startedAt) / 1_000_000;
+        eventPublisher.publish(route, request.getMethod(), request.getRequestURI(), outcome,
+                statusCode, rateLimited, durationMs, correlationId);
+
+        return result;
+    }
+
+    private ResponseEntity<byte[]> forward(CompiledRoute compiledRoute, HttpServletRequest request,
+                                           String correlationId, HttpHeaders policyHeaders) {
         GatewayRoute route = compiledRoute.getGatewayRoute();
+        byte[] body = readBody(request);
 
+        String idempotencyKey = request.getHeader(IdempotencyService.HEADER);
+        boolean idempotent = route.isIdempotencyEnabled() && "POST".equals(request.getMethod())
+                && idempotencyKey != null && !idempotencyKey.trim().isEmpty();
 
-        // to check if method is allowed or not (API method)
+        if(idempotent) {
+            idempotencyKey = idempotencyKey.trim();
+            IdempotencyService.Decision decision = idempotencyService.begin(route, idempotencyKey);
 
-        if(!route.getAllowedMethods().contains(request.getMethod())) {
-            outcome = "METHOD_NOT_ALLOWED";
-            statusCode = HttpStatus.METHOD_NOT_ALLOWED.value();
-
-            HttpHeaders headers = new HttpHeaders();
-            headers.set(HttpHeaders.ALLOW, String.join(", ", route.getAllowedMethods()));
-
-            return error(HttpStatus.METHOD_NOT_ALLOWED, "HTTP method is not allowed for this route",
-                    correlationId, headers);
+            if(decision.getState() == IdempotencyService.State.IN_PROGRESS) {
+                throw new GatewayPolicyException(HttpStatus.CONFLICT,
+                        "A request with this Idempotency-Key is already in progress", "IDEMPOTENCY_CONFLICT");
+            }
+            if(decision.getState() == IdempotencyService.State.REPLAY) {
+                policyHeaders.set(IDEMPOTENT_REPLAY_HEADER, "true");
+                return toResponse(decision.getResponse().get(), correlationId, policyHeaders);
+            }
         }
 
-        // Checking Rate Limiting
-
-
-        RateLimitResult rateLimit = rateLimitService.check(route, request.getRemoteAddr());
-
-        policyHeaders = rateLimitHeaders(rateLimit);
-
-        if(!rateLimit.isAllowed()) {
-            rateLimited = true;
-            outcome = "RATE_LIMITED";
-            statusCode = HttpStatus.TOO_MANY_REQUESTS.value();
-
-            policyHeaders.set(HttpHeaders.RETRY_AFTER,
-                    String.valueOf(rateLimit.getRetryAfterSeconds()));
-
-            return error(HttpStatus.TOO_MANY_REQUESTS, "Rate limit exceeded",
-                    correlationId, policyHeaders);
+        StoredResponse response;
+        try {
+            response = proxyService.forward(compiledRoute, request.getMethod(), request.getRequestURI(),
+                    request.getQueryString(), requestHeaders(request), body, correlationId);
+        }
+        catch(RuntimeException exception) {
+            if(idempotent) {
+                idempotencyService.abandon(route, idempotencyKey);
+            }
+            throw exception;
         }
 
-        // Idempotency Check
-        // if request comes again for post we send the same response from Redis
-
-
-        if(route.isIdempotencyEnabled() && "POST".equals(request.getMethod())) {
-            //idempotencyService.
+        if(idempotent) {
+            idempotencyService.complete(route, idempotencyKey, response);
         }
+        return toResponse(response, correlationId, policyHeaders);
+    }
 
-        return error(
-                HttpStatus.INTERNAL_SERVER_ERROR,
-                "Gateway request processing is incomplete",
-                correlationId,
-                null
-        );
+    private ResponseEntity<byte[]> toResponse(StoredResponse stored, String correlationId,
+                                              HttpHeaders policyHeaders) {
+        HttpHeaders headers = new HttpHeaders();
+        for(Map.Entry<String, List<String>> header : stored.getHeaders().entrySet()) {
+            headers.put(header.getKey(), new ArrayList<String>(header.getValue()));
+        }
+        for(String name : policyHeaders.headerNames()) {
+            headers.put(name, new ArrayList<String>(policyHeaders.getOrEmpty(name)));
+        }
+        headers.set("X-Correlation-ID", correlationId);
 
+        return ResponseEntity.status(stored.getStatus()).headers(headers).body(stored.getBody());
+    }
+
+    private Map<String, List<String>> requestHeaders(HttpServletRequest request) {
+        Map<String, List<String>> headers = new LinkedHashMap<String, List<String>>();
+        Enumeration<String> names = request.getHeaderNames();
+        while(names != null && names.hasMoreElements()) {
+            String name = names.nextElement();
+            headers.put(name, Collections.list(request.getHeaders(name)));
+        }
+        return headers;
+    }
+
+    private byte[] readBody(HttpServletRequest request) {
+        try {
+            return request.getInputStream().readAllBytes();
+        }
+        catch(IOException exception) {
+            throw new GatewayPolicyException(HttpStatus.BAD_REQUEST,
+                    "Request body could not be read", "BAD_REQUEST");
+        }
+    }
+
+    private String clientIp(HttpServletRequest request) {
+        return request.getRemoteAddr();
     }
 
 

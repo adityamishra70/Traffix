@@ -5,3 +5,5 @@ target/
 node_modules/
 # contains local DB credentials
 api-management-service/src/main/resources/application.properties
+
+.env
