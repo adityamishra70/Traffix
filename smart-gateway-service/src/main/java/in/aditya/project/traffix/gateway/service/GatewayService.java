@@ -34,16 +34,19 @@ public class GatewayService {
     private final IdempotencyService idempotencyService;
     private final ProxyService proxyService;
     private final RequestEventPublisher eventPublisher;
+    private final ClientIpResolver clientIpResolver;
 
     public GatewayService(RouteRegistry routeRegistry, ObjectMapper objectMapper,
                           RateLimitService rateLimitService, IdempotencyService idempotencyService,
-                          ProxyService proxyService, RequestEventPublisher eventPublisher) {
+                          ProxyService proxyService, RequestEventPublisher eventPublisher,
+                          ClientIpResolver clientIpResolver) {
         this.routeRegistry = routeRegistry;
         this.objectMapper = objectMapper;
         this.rateLimitService = rateLimitService;
         this.idempotencyService = idempotencyService;
         this.proxyService = proxyService;
         this.eventPublisher = eventPublisher;
+        this.clientIpResolver = clientIpResolver;
     }
 
     public ResponseEntity<byte[]> handle(HttpServletRequest request) {
@@ -189,7 +192,7 @@ public class GatewayService {
     }
 
     private String clientIp(HttpServletRequest request) {
-        return request.getRemoteAddr();
+        return clientIpResolver.resolve(request);
     }
 
 

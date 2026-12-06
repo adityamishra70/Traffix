@@ -270,3 +270,17 @@ Configure the database, Kafka, Redis, and application properties before starting
 Traffix explores the design and implementation of a distributed API management platform by combining API gateway functionality, centralized configuration management, event-driven communication, and independent analytics processing.
 
 **Traffix — Manage APIs. Control Traffic. Understand Performance.**
+
+## 🧪 Local Run Notes & Behaviour
+
+Required environment variables (see `.env.example`): `TRAFFIX_DB_PASSWORD`, `TRAFFIX_JWT_SECRET` (32+ chars),
+`GATEKEEPER_GATEWAY_PASSWORD`. Start Redis and Kafka with `docker compose up -d`. The projects target Java 21;
+on JDK 17 add `-Djava.version=17` to the Maven commands.
+
+- Rate limiting is per client IP (fixed 60s window, Redis) and fails closed (503) if Redis is down.
+  Behind a load balancer set `GATEKEEPER_TRUSTED_PROXIES` (comma-separated) so `X-Forwarded-For` is honoured.
+- POSTs with an `Idempotency-Key` on idempotency-enabled routes are replayed from Redis for 24h
+  (`Idempotent-Replayed: true`); a concurrent duplicate gets 409; 5xx responses are not stored.
+- Target failures map to 502 (unreachable) and 504 (timeout).
+- Analytics counters are in memory (`GET /api/analytics/routes`) and reset on restart.
+- Rotate the seeded `platform-admin` and `gateway-service` passwords (migration V3) before real use.
