@@ -1,75 +1,77 @@
 package in.aditya.project.traffix.analytics.service;
 
+import in.aditya.project.traffix.analytics.model.AnalyticsSummary;
 import in.aditya.project.traffix.analytics.model.RequestEvent;
-import in.aditya.project.traffix.analytics.model.RouteStats;
+import in.aditya.project.traffix.analytics.model.RequestEventDocument;
+import in.aditya.project.traffix.analytics.repository.RequestEventRepository;
+import org.springframework.data.domain.Sort;
+import org.springframework.data.mongodb.core.MongoTemplate;
+import org.springframework.data.mongodb.core.query.Criteria;
+import org.springframework.data.mongodb.core.query.Query;
 import org.springframework.stereotype.Service;
 
-import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.LongAdder;
-
-// In-memory aggregation per organization and route. Counters reset when the service restarts.
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
 
 @Service
 public class AnalyticsService {
 
-    private static class Counters {
-        final LongAdder total = new LongAdder();
-        final LongAdder rateLimited = new LongAdder();
-        final LongAdder serverErrors = new LongAdder();
-        final LongAdder durationSum = new LongAdder();
-        volatile long maxDuration;
-        final Map<String, LongAdder> outcomes = new ConcurrentHashMap<String, LongAdder>();
+    static final int MAX_EVENTS = 200000;
+    public static final int MAX_HOURS = 24 * 30;
+
+    private final RequestEventRepository repository;
+    private final MongoTemplate mongoTemplate;
+
+    public AnalyticsService(RequestEventRepository repository, MongoTemplate mongoTemplate) {
+        this.repository = repository;
+        this.mongoTemplate = mongoTemplate;
     }
 
-    private final Map<String, Counters> byRoute = new ConcurrentHashMap<String, Counters>();
-
+    // Stores one gateway event. Requests that matched no route have no tenant and are ignored.
     public void record(RequestEvent event) {
-        if(event == null || event.getOrganizationId() == null || event.getRouteId() == null) {
-            return; // requests that matched no route have no tenant to attribute to
+        if(event == null || event.getEventId() == null || event.getOrganizationId() == null
+                || event.getRouteId() == null) {
+            return;
         }
-        Counters counters = byRoute.computeIfAbsent(key(event.getOrganizationId(), event.getRouteId()),
-                k -> new Counters());
-
-        counters.total.increment();
-        if(event.isRateLimited()) {
-            counters.rateLimited.increment();
-        }
-        if(event.getStatusCode() >= 500) {
-            counters.serverErrors.increment();
-        }
-        counters.durationSum.add(event.getDurationMs());
-        synchronized(counters) {
-            counters.maxDuration = Math.max(counters.maxDuration, event.getDurationMs());
-        }
-        String outcome = event.getOutcome() == null ? "UNKNOWN" : event.getOutcome();
-        counters.outcomes.computeIfAbsent(outcome, k -> new LongAdder()).increment();
+        RequestEventDocument document = new RequestEventDocument();
+        document.setEventId(event.getEventId());
+        document.setOrganizationId(event.getOrganizationId());
+        document.setRouteId(event.getRouteId());
+        document.setMethod(event.getMethod());
+        document.setOutcome(event.getOutcome());
+        document.setStatusCode(event.getStatusCode());
+        document.setRateLimited(event.isRateLimited());
+        document.setDurationMs(event.getDurationMs());
+        document.setOccurredAt(parse(event.getOccurredAt()));
+        repository.save(document);
     }
 
-    // organizationId == null returns every tenant (platform admin view)
-    public List<RouteStats> stats(Long organizationId) {
-        List<RouteStats> result = new ArrayList<RouteStats>();
-        for(Map.Entry<String, Counters> entry : byRoute.entrySet()) {
-            String[] parts = entry.getKey().split(":", 2);
-            Long orgId = Long.valueOf(parts[0]);
-            if(organizationId != null && !organizationId.equals(orgId)) {
-                continue;
-            }
-            Counters c = entry.getValue();
-            long total = c.total.sum();
-            Map<String, Long> outcomes = new TreeMap<String, Long>();
-            for(Map.Entry<String, LongAdder> outcome : c.outcomes.entrySet()) {
-                outcomes.put(outcome.getKey(), outcome.getValue().sum());
-            }
-            result.add(new RouteStats(orgId, parts[1], total, c.rateLimited.sum(), c.serverErrors.sum(),
-                    total == 0 ? 0 : (double) c.durationSum.sum() / total, c.maxDuration, outcomes));
+    public AnalyticsSummary summary(Long organizationId, int hours) {
+        int window = Math.max(1, Math.min(hours, MAX_HOURS));
+        Instant to = Instant.now();
+        Instant from = to.minus(Duration.ofHours(window));
+
+        Criteria criteria = Criteria.where("occurredAt").gte(from);
+        if(organizationId != null) {
+            criteria = criteria.and("organizationId").is(organizationId);
         }
-        result.sort(Comparator.comparing(RouteStats::getOrganizationId)
-                .thenComparing(RouteStats::getRouteId));
-        return result;
+        Query query = new Query(criteria).with(Sort.by(Sort.Direction.DESC, "occurredAt")).limit(MAX_EVENTS + 1);
+
+        List<RequestEventDocument> events = mongoTemplate.find(query, RequestEventDocument.class);
+        boolean truncated = events.size() > MAX_EVENTS;
+        if(truncated) {
+            events = events.subList(0, MAX_EVENTS);
+        }
+        return StatsCalculator.compute(events, from, to, window, truncated);
     }
 
-    private String key(Long organizationId, String routeId) {
-        return organizationId + ":" + routeId;
+    private Instant parse(String value) {
+        try {
+            return value == null ? Instant.now() : Instant.parse(value);
+        }
+        catch(Exception exception) {
+            return Instant.now();
+        }
     }
 }

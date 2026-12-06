@@ -12,9 +12,12 @@ public class RouteStats {
     private Long organizationId;
     private String routeId;
     private long totalRequests;
-    private long rateLimitedRequests;
+    private long successful;
+    private long clientErrors;
     private long serverErrors;
+    private long rateLimitedRequests;
     private double averageDurationMs;
+    private long p95DurationMs;
     private long maxDurationMs;
     private Map<String, Long> outcomes;
 }

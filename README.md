@@ -282,5 +282,9 @@ on JDK 17 add `-Djava.version=17` to the Maven commands.
 - POSTs with an `Idempotency-Key` on idempotency-enabled routes are replayed from Redis for 24h
   (`Idempotent-Replayed: true`); a concurrent duplicate gets 409; 5xx responses are not stored.
 - Target failures map to 502 (unreachable) and 504 (timeout).
-- Analytics counters are in memory (`GET /api/analytics/routes`) and reset on restart.
+- Analytics stores every gateway event in MongoDB (`TRAFFIX_MONGO_URI`, default `mongodb://localhost:27017/traffix_analytics`,
+  auto-deleted after 30 days). Tenants see usage and errors in the **Analysis** tab of the management UI.
+- The **Analyze with AI** button sends only aggregated numbers (no IPs, paths or bodies) to the Claude API.
+  Set `ANTHROPIC_API_KEY` on analytics-service to enable it; without it the button reports that AI is not configured.
+  Reports are cached for 5 minutes per tenant and range.
 - Rotate the seeded `platform-admin` and `gateway-service` passwords (migration V3) before real use.

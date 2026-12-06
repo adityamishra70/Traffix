@@ -18,18 +18,18 @@
             <span>Traffix</span>
         </a>
         <div class="story-copy">
-            <p class="eyebrow">API MANAGEMENT SERVICE</p>
-            <h1>One control plane.<br>Every tenant in its lane.</h1>
-            <p class="story-lead">Provision organizations, configure gateway routes and keep every tenant boundary explicit.</p>
-            <div class="architecture-strip" aria-label="Traffix architecture">
-                <div><span>01</span><strong>Manage</strong><small>Control plane</small></div>
+            <p class="eyebrow">TRAFFIX CONTROL PLANE</p>
+            <h1>Shape every request<br>before it reaches your API.</h1>
+            <p class="story-lead">Rate limits, idempotency, header rules and live analytics. Configured in seconds, enforced at the edge, explained by AI.</p>
+            <div class="architecture-strip" aria-label="What Traffix does">
+                <div><span>01</span><strong>Route</strong><small>Match &amp; forward</small></div>
                 <i></i>
-                <div><span>02</span><strong>Route</strong><small>Data plane</small></div>
+                <div><span>02</span><strong>Protect</strong><small>Limits &amp; replay safety</small></div>
                 <i></i>
-                <div><span>03</span><strong>Observe</strong><small>Analytics</small></div>
+                <div><span>03</span><strong>Observe</strong><small>Insights &amp; AI</small></div>
             </div>
         </div>
-        <p class="story-footer">Traffix · Spring Boot API Gateway</p>
+        <p class="story-footer">Traffix &middot; API gateway platform</p>
     </section>
 
     <section class="login-panel">
@@ -42,7 +42,7 @@
 
             <label class="field">
                 <span>Username</span>
-                <input id="loginUsername" name="username" autocomplete="username" placeholder="platform-admin" required>
+                <input id="loginUsername" name="username" autocomplete="username" placeholder="Username" required>
             </label>
 
             <label class="field">
@@ -58,15 +58,6 @@
             <button id="loginButton" class="button button-primary button-wide" type="submit">
                 <span>Sign in</span><span aria-hidden="true">→</span>
             </button>
-
-            <div class="demo-access">
-                <span>Demo shortcuts</span>
-                <div>
-                    <button type="button" class="chip demo-login" data-username="platform-admin" data-password="platform123">Platform</button>
-                    <button type="button" class="chip demo-login" data-username="foodfast-admin" data-password="foodfast123">FoodFast</button>
-                    <button type="button" class="chip demo-login" data-username="quickshop-admin" data-password="quickshop123">QuickShop</button>
-                </div>
-            </div>
         </form>
     </section>
 </main>
@@ -197,6 +188,28 @@
                         <strong>No audit records</strong><span>Changes made from this panel will appear here.</span>
                     </div>
                 </div>
+            </section>
+
+            <section id="analysisSection" class="page-section hidden">
+                <div class="section-heading">
+                    <div>
+                        <p class="eyebrow">TRAFFIC INSIGHTS</p>
+                        <h1>Analysis</h1>
+                        <p class="muted">How your routes are being used, and where requests are failing.</p>
+                    </div>
+                    <div class="analysis-actions">
+                        <select id="analysisRange" class="status-select" aria-label="Time range">
+                            <option value="1">Last hour</option>
+                            <option value="24" selected>Last 24 hours</option>
+                            <option value="168">Last 7 days</option>
+                            <option value="720">Last 30 days</option>
+                        </select>
+                        <button id="refreshAnalysisButton" class="button button-quiet" type="button">Refresh</button>
+                        <button id="analyzeButton" class="button button-primary" type="button">Analyze with AI</button>
+                    </div>
+                </div>
+                <div id="analysisReport" class="ai-report hidden" aria-live="polite"></div>
+                <div id="analysisContent"></div>
             </section>
         </div>
     </div>

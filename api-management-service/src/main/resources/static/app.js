@@ -38,7 +38,8 @@
             "routeDialogTitle", "routePk", "routeId", "routeName", "routePathPattern", "routeTargetBaseUrl",
             "routeTargetPathPrefix", "routeRequestsPerMinute", "routeResponseTimeout", "routeAllowedMethods",
             "routeIdempotency", "routeActive", "addHeaderRuleButton", "headerRulesContainer", "versionsDialog",
-            "versionsDialogTitle", "versionsTimeline", "toastContainer"
+            "versionsDialogTitle", "versionsTimeline", "toastContainer", "analysisSection", "analysisRange",
+            "refreshAnalysisButton", "analyzeButton", "analysisContent", "analysisReport"
         ];
 
         ids.forEach(function(id) {
@@ -67,6 +68,12 @@
         elements.addHeaderRuleButton.addEventListener("click", function() { addHeaderRule(); });
         elements.headerRulesContainer.addEventListener("click", removeHeaderRule);
         elements.refreshAuditButton.addEventListener("click", loadAudits);
+        elements.refreshAnalysisButton.addEventListener("click", function() { loadAnalysis().catch(handlePageError); });
+        elements.analysisRange.addEventListener("change", function() {
+            elements.analysisReport.classList.add("hidden");
+            loadAnalysis().catch(handlePageError);
+        });
+        elements.analyzeButton.addEventListener("click", runAiAnalysis);
 
         document.querySelectorAll(".close-dialog").forEach(function(button) {
             button.addEventListener("click", function() {
@@ -79,14 +86,6 @@
                 if(event.target === dialog) {
                     dialog.close();
                 }
-            });
-        });
-
-        document.querySelectorAll(".demo-login").forEach(function(button) {
-            button.addEventListener("click", function() {
-                elements.loginUsername.value = button.dataset.username;
-                elements.loginPassword.value = button.dataset.password;
-                elements.loginPassword.focus();
             });
         });
     }
@@ -160,6 +159,8 @@
         state.routes = [];
         state.organization = null;
         state.audits = [];
+        elements.analysisReport.classList.add("hidden");
+        elements.analysisContent.innerHTML = "";
         showLogin();
         if(showMessage !== false) {
             toast("Signed out", "Your browser session has been cleared.");
@@ -191,6 +192,7 @@
         ] : [
             { id: "overview", label: "Overview" },
             { id: "routes", label: "Routes" },
+            { id: "analysis", label: "Analysis" },
             { id: "organizationProfile", label: "My organization" },
             { id: "audit", label: "Audit records" }
         ];
@@ -213,14 +215,16 @@
             organizations: elements.organizationsSection,
             routes: elements.routesSection,
             organizationProfile: elements.organizationProfileSection,
-            audit: elements.auditSection
+            audit: elements.auditSection,
+            analysis: elements.analysisSection
         };
         var titleMap = {
             overview: "Overview",
             organizations: "Organizations",
             routes: "Routes",
             organizationProfile: "My organization",
-            audit: "Audit records"
+            audit: "Audit records",
+            analysis: "Analysis"
         };
 
         Object.keys(sectionMap).forEach(function(key) {
@@ -247,6 +251,9 @@
             }
             else if(section === "audit") {
                 await loadAudits();
+            }
+            else if(section === "analysis") {
+                await loadAnalysis();
             }
         }
         catch(error) {
@@ -768,6 +775,132 @@
         }).join("");
         elements.auditEmpty.classList.toggle("hidden", state.audits.length !== 0);
         elements.auditTableBody.closest(".table-scroll").classList.toggle("hidden", state.audits.length === 0);
+    }
+
+    // ---------- Analysis ----------
+
+    function analysisHours() {
+        return parseInt(elements.analysisRange.value, 10) || 24;
+    }
+
+    async function loadAnalysis() {
+        elements.analysisContent.innerHTML = loadingBlock("Loading traffic summary...");
+        var summary = await api("/api/tenant/analytics/summary?hours=" + analysisHours());
+        renderAnalysis(summary);
+    }
+
+    function renderAnalysis(summary) {
+        if(!summary.totalRequests) {
+            elements.analysisContent.innerHTML =
+                '<div class="empty-state"><strong>No traffic yet</strong>' +
+                '<span>Requests sent through the gateway to your routes will appear here.</span></div>';
+            return;
+        }
+
+        var failed = summary.serverErrors;
+        var failRate = (failed * 100 / summary.totalRequests).toFixed(1);
+        var html = '<div class="stats-grid analysis-stats">' +
+            statCard("Requests", formatNumber(summary.totalRequests), summary.successful + " SUCCESSFUL") +
+            statCard("Server errors", formatNumber(failed), failRate + "% OF REQUESTS") +
+            statCard("Rate limited", formatNumber(summary.rateLimited), summary.clientErrors + " OTHER CLIENT ERRORS") +
+            statCard("Latency", summary.averageDurationMs + " ms", "P95 " + summary.p95DurationMs + " ms") +
+            '</div>';
+
+        if(summary.truncated) {
+            html += '<p class="form-error">This range has more events than can be analysed; the oldest were left out. Choose a shorter range.</p>';
+        }
+
+        html += '<div class="table-card chart-card"><div class="chart-head"><strong>Traffic over time</strong>' +
+            '<span class="chart-legend"><i class="dot dot-ok"></i>Successful / other' +
+            '<i class="dot dot-limited"></i>Rate limited<i class="dot dot-error"></i>Server errors</span></div>' +
+            trafficChart(summary) + '</div>';
+
+        html += '<div class="table-card"><div class="table-scroll"><table><thead><tr>' +
+            '<th>Route</th><th>Requests</th><th>Server errors</th><th>Rate limited</th><th>Avg latency</th><th>P95</th><th>Health</th>' +
+            '</tr></thead><tbody>' +
+            summary.routes.map(function(route) {
+                var errorPercent = route.totalRequests ? route.serverErrors * 100 / route.totalRequests : 0;
+                var health = errorPercent >= 5 ? ["suspended", "Failing"] : errorPercent > 0 ? ["pending", "Degraded"] : ["active", "Healthy"];
+                return '<tr><td><span class="path-code">' + escapeHtml(route.routeId) + '</span></td>' +
+                    '<td>' + formatNumber(route.totalRequests) + '</td>' +
+                    '<td>' + formatNumber(route.serverErrors) + ' <small class="muted">(' + errorPercent.toFixed(1) + '%)</small></td>' +
+                    '<td>' + formatNumber(route.rateLimitedRequests) + '</td>' +
+                    '<td>' + route.averageDurationMs + ' ms</td><td>' + route.p95DurationMs + ' ms</td>' +
+                    '<td><span class="status status-' + health[0] + '">' + health[1] + '</span></td></tr>';
+            }).join("") + '</tbody></table></div></div>';
+
+        elements.analysisContent.innerHTML = html;
+    }
+
+    function trafficChart(summary) {
+        var points = summary.timeline;
+        var width = 720, height = 170, top = 10, bottom = 22;
+        var max = Math.max.apply(null, points.map(function(p) { return p.requests; }).concat([1]));
+        var slot = width / points.length;
+        var barWidth = Math.max(Math.min(slot - 3, 40), 2);
+        var plotHeight = height - top - bottom;
+
+        var bars = points.map(function(point, index) {
+            var x = index * slot + (slot - barWidth) / 2;
+            var errors = point.serverErrors, limited = point.rateLimited;
+            var okCount = Math.max(point.requests - errors - limited, 0);
+            var y = height - bottom;
+            var parts = "";
+            [[okCount, "var(--forest-2)"], [limited, "var(--orange)"], [errors, "var(--red)"]].forEach(function(segment) {
+                if(segment[0] > 0) {
+                    var segmentHeight = Math.max(segment[0] / max * plotHeight, 1);
+                    y -= segmentHeight;
+                    parts += '<rect x="' + x.toFixed(1) + '" y="' + y.toFixed(1) + '" width="' + barWidth.toFixed(1) +
+                        '" height="' + segmentHeight.toFixed(1) + '" fill="' + segment[1] + '" rx="1.5"></rect>';
+                }
+            });
+            return '<g><title>' + escapeHtml(formatDateTime(point.time)) + ': ' + point.requests + ' requests, ' +
+                errors + ' server errors, ' + limited + ' rate limited</title>' + parts + '</g>';
+        }).join("");
+
+        var first = points.length ? formatDateTime(points[0].time) : "";
+        var last = points.length ? formatDateTime(points[points.length - 1].time) : "";
+        return '<svg class="traffic-chart" viewBox="0 0 ' + width + ' ' + height + '" role="img" aria-label="Requests over time">' +
+            '<line x1="0" x2="' + width + '" y1="' + (height - bottom) + '" y2="' + (height - bottom) + '" stroke="var(--line)"></line>' +
+            '<text x="0" y="9" font-size="10" fill="var(--muted)">peak ' + max + '</text>' + bars +
+            '<text x="0" y="' + (height - 6) + '" font-size="10" fill="var(--muted)">' + escapeHtml(first) + '</text>' +
+            '<text x="' + width + '" y="' + (height - 6) + '" font-size="10" text-anchor="end" fill="var(--muted)">' + escapeHtml(last) + '</text>' +
+            '</svg>';
+    }
+
+    async function runAiAnalysis() {
+        var box = elements.analysisReport;
+        setButtonLoading(elements.analyzeButton, true, "Analyzing...");
+        box.classList.remove("hidden");
+        box.textContent = "Asking the AI to review your traffic. This can take a few seconds...";
+        try {
+            var result = await api("/api/tenant/analytics/analyze?hours=" + analysisHours(), { method: "POST" });
+            box.replaceChildren();
+            var title = document.createElement("strong");
+            title.textContent = "AI analysis · " + (result.periodHours >= 24 ? (result.periodHours / 24) + " day(s)" : result.periodHours + " hour(s)");
+            var text = document.createElement("div");
+            text.className = "ai-report-text";
+            text.textContent = result.report;           // textContent: the report is never interpreted as HTML
+            var note = document.createElement("small");
+            note.className = "muted";
+            note.textContent = "Generated " + formatDateTime(result.generatedAt) + (result.cached ? " (reused from a recent run)" : "") +
+                ". AI-written summaries can be wrong; check the figures below.";
+            box.appendChild(title);
+            box.appendChild(text);
+            box.appendChild(note);
+        }
+        catch(error) {
+            box.textContent = "";
+            box.classList.add("hidden");
+            toast("AI analysis failed", error.message, true);
+        }
+        finally {
+            setButtonLoading(elements.analyzeButton, false);
+        }
+    }
+
+    function formatNumber(value) {
+        return Number(value).toLocaleString();
     }
 
     async function api(path, options) {

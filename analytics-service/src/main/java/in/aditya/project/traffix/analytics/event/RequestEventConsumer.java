@@ -19,11 +19,14 @@ public class RequestEventConsumer {
 
     @KafkaListener(topics = "${gateway.kafka.request-topic}", groupId = "${analytics.kafka.group}")
     public void onRequest(String payload) {
+        RequestEvent event;
         try {
-            analyticsService.record(objectMapper.readValue(payload, RequestEvent.class));
+            event = objectMapper.readValue(payload, RequestEvent.class);
         }
         catch(Exception exception) {
-            // a malformed event must not block the partition
+            return; // a malformed event can never succeed, so skip it instead of blocking the partition
         }
+        // storage errors propagate so Kafka retries the record instead of silently losing it
+        analyticsService.record(event);
     }
 }
